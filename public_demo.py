@@ -11,6 +11,7 @@ from mind_reset.content.perspectives.registry import CANONICAL_PERSPECTIVE_IDS, 
 from mind_reset.content.translations import TEXTS
 from mind_reset.reflection.rules import generate_summary
 from perspective_app import BRAND_NAME, COPY, LANGUAGES
+from public_demo_build import emit_build_marker
 
 
 NOTICE = (
@@ -59,6 +60,7 @@ def result_is_available(adapter, locale, topic):
 
 
 def run():
+    emit_build_marker()
     try:
         st.set_option("client.showErrorDetails", "none")
         error_mode = st.get_option("client.showErrorDetails")

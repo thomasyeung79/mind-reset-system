@@ -15,6 +15,7 @@ from mind_reset.content.perspectives.catalog import PerspectiveCatalog
 from mind_reset.content.perspectives.registry import get_perspective
 from mind_reset.content.secular.catalog import CatalogEntry, ReviewStatus
 from public_demo import NOTICE, UNAVAILABLE, demo_topics, reject
+import public_demo_build
 
 
 APP = Path(__file__).resolve().parents[1] / "public_demo.py"
@@ -189,3 +190,51 @@ raise RuntimeError("SYNTHETIC_UNCAUGHT_DETAIL")
             self.assertEqual([error.value for error in app.error], [UNAVAILABLE])
             self.assertNotIn("four_snapshot", app.session_state)
         self.assertEqual([item.getMessage() for item in records.records], ["DEMO_CONFIG_CORS_REJECTED"])
+
+    def test_build_marker_is_fixed_and_emitted_once_across_sessions(self):
+        with (
+            patch.object(public_demo_build, "_emitted", False),
+            self.assertLogs("mindharmony.build_marker", level="WARNING") as logs,
+        ):
+            first = AppTest.from_file(str(APP)).run()
+            st.cache_resource.clear()
+            second = AppTest.from_file(str(APP)).run()
+            first.run()
+
+        self.assertEqual([record.getMessage() for record in logs.records], [
+            "MINDHARMONY_PUBLIC_DEMO_BUILD=2e8j-50d3d2d-v1 "
+            "BASELINE_SHA=50d3d2d9192a21ce355bf9ef2568f49cea7114e7",
+        ])
+        for app in (first, second):
+            self.assertFalse(app.error)
+            self.assertFalse(app.exception)
+            self.assertNotIn("MINDHARMONY_PUBLIC_DEMO_BUILD", repr(app))
+
+    def test_build_marker_precedes_failure_without_leaking_to_browser(self):
+        with (
+            patch.object(public_demo_build, "_emitted", False),
+            patch("mind_reset.content.perspectives.registry.get_perspective",
+                  side_effect=RuntimeError("SYNTHETIC_STARTUP_FAILURE")),
+            self.assertLogs("mindharmony", level="WARNING") as logs,
+        ):
+            app = AppTest.from_file(str(APP)).run()
+            app.run()
+
+        self.assertEqual([record.getMessage() for record in logs.records], [
+            public_demo_build.BUILD_MARKER, "DEMO_CONTENT_INIT_FAILED",
+        ])
+        self.assertEqual([error.value for error in app.error], [UNAVAILABLE])
+        self.assertFalse(app.exception)
+        self.assertNotIn(public_demo_build.BUILD_MARKER, repr(app))
+
+    def test_build_marker_logging_failure_does_not_interrupt_rendering(self):
+        with (
+            patch.object(public_demo_build, "_emitted", False),
+            patch.object(public_demo_build.LOGGER, "warning", side_effect=OSError("synthetic")) as emit,
+        ):
+            app = AppTest.from_file(str(APP)).run()
+            app.run()
+
+        emit.assert_called_once_with(public_demo_build.BUILD_MARKER)
+        self.assertFalse(app.error)
+        self.assertFalse(app.exception)
