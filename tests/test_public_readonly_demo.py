@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import logging
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -13,13 +14,16 @@ from mind_reset.content.perspectives.base import PerspectiveRequest
 from mind_reset.content.perspectives.catalog import PerspectiveCatalog
 from mind_reset.content.perspectives.registry import get_perspective
 from mind_reset.content.secular.catalog import CatalogEntry, ReviewStatus
-from public_demo import NOTICE, UNAVAILABLE, demo_topics
+from public_demo import NOTICE, UNAVAILABLE, demo_topics, reject
 
 
 APP = Path(__file__).resolve().parents[1] / "public_demo.py"
 
 
 class ReadOnlyDemoTests(unittest.TestCase):
+    def setUp(self):
+        st.cache_resource.clear()
+
     def test_platform_simulation_displays_all_topics_without_input(self):
         original = st.get_option
         overrides = {"server.enableXsrfProtection": False, "browser.gatherUsageStats": True}
@@ -70,22 +74,118 @@ class ReadOnlyDemoTests(unittest.TestCase):
             patch("mind_reset.content.perspectives.registry.get_perspective", side_effect=RuntimeError(marker)),
             redirect_stdout(output),
             redirect_stderr(output),
+            self.assertLogs("mindharmony.public_demo", level="WARNING") as records,
         ):
             app = AppTest.from_file(str(APP)).run()
         self.assertFalse(app.exception)
         self.assertEqual([error.value for error in app.error], [UNAVAILABLE])
         self.assertFalse(app.get("tab"))
         self.assertNotIn(marker, output.getvalue())
+        self.assertEqual([item.getMessage() for item in records.records], ["DEMO_CONTENT_INIT_FAILED"])
+        self.assertTrue(all(item.exc_info is None for item in records.records))
 
     def test_unsafe_cors_or_error_detail_refuses_render(self):
         original = st.get_option
-        for bad_key, bad_value in (("server.enableCORS", False), ("client.showErrorDetails", "full")):
+        for bad_key, bad_value, code in (
+            ("server.enableCORS", False, "DEMO_CONFIG_CORS_REJECTED"),
+            ("client.showErrorDetails", "full", "DEMO_CONFIG_ERROR_DETAILS_REJECTED"),
+            ("client.showErrorDetails", "false", "DEMO_CONFIG_ERROR_DETAILS_REJECTED"),
+            ("client.showErrorDetails", False, "DEMO_CONFIG_ERROR_DETAILS_REJECTED"),
+        ):
+            st.cache_resource.clear()
             with self.subTest(option=bad_key):
                 def option(key):
                     return bad_value if key == bad_key else original(key)
 
-                with patch.object(st, "get_option", side_effect=option):
+                with (
+                    patch.object(st, "get_option", side_effect=option),
+                    self.assertLogs("mindharmony.public_demo", level=logging.WARNING) as records,
+                ):
                     app = AppTest.from_file(str(APP)).run()
+                self.assertEqual([item.getMessage() for item in records.records], [code])
                 self.assertFalse(app.exception)
                 self.assertEqual([error.value for error in app.error], [UNAVAILABLE])
                 self.assertFalse(app.get("tab"))
+
+    def test_explicit_error_mode_is_set_before_config_check(self):
+        original = st.get_option
+        observed = []
+
+        def option(key):
+            if key == "client.showErrorDetails":
+                observed.append(original(key))
+            return original(key)
+
+        for initial in ("none", "false", False):
+            with self.subTest(initial=initial):
+                try:
+                    st.set_option("client.showErrorDetails", initial)
+                    self.assertEqual(original("client.showErrorDetails"), initial)
+                    with patch.object(st, "get_option", side_effect=option):
+                        app = AppTest.from_file(str(APP)).run()
+                    self.assertFalse(app.error)
+                    self.assertFalse(app.exception)
+                finally:
+                    st.set_option("client.showErrorDetails", "none")
+        self.assertEqual(observed, ["none", "none", "none"])
+
+    def test_effective_none_removes_uncaught_error_details_from_browser_payload(self):
+        script = """from public_demo import run
+run()
+raise RuntimeError("SYNTHETIC_UNCAUGHT_DETAIL")
+"""
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            app = AppTest.from_string(script).run()
+        self.assertEqual(len(app.exception), 1)
+        exception = app.exception[0].proto
+        self.assertFalse(exception.type)
+        self.assertFalse(exception.stack_trace)
+        self.assertNotIn("SYNTHETIC_UNCAUGHT_DETAIL", exception.message)
+
+    def test_set_option_failure_is_generic_and_does_not_initialize(self):
+        with (
+            patch.object(st, "set_option", side_effect=RuntimeError("SYNTHETIC_SET_OPTION_DETAIL")),
+            patch("mind_reset.content.perspectives.registry.get_perspective") as initialize,
+            self.assertLogs("mindharmony.public_demo", level="WARNING") as records,
+        ):
+            app = AppTest.from_file(str(APP)).run()
+        initialize.assert_not_called()
+        self.assertFalse(app.exception)
+        self.assertEqual([error.value for error in app.error], [UNAVAILABLE])
+        self.assertEqual([item.getMessage() for item in records.records], ["DEMO_CONFIG_ERROR_DETAILS_REJECTED"])
+        self.assertTrue(all(item.exc_info is None for item in records.records))
+
+    def test_rate_limit_is_per_category_and_recovers_after_interval(self):
+        with (
+            patch("public_demo.monotonic", side_effect=[10, 11, 12, 69, 70]),
+            patch.object(st, "error") as public_error,
+            self.assertLogs("mindharmony.public_demo", level="WARNING") as records,
+        ):
+            reject("DEMO_CONFIG_CORS_REJECTED")
+            reject("DEMO_CONFIG_CORS_REJECTED")
+            reject("DEMO_CONTENT_INIT_FAILED")
+            reject("DEMO_CONFIG_CORS_REJECTED")
+            reject("DEMO_CONFIG_CORS_REJECTED")
+        self.assertEqual([item.getMessage() for item in records.records], [
+            "DEMO_CONFIG_CORS_REJECTED", "DEMO_CONTENT_INIT_FAILED", "DEMO_CONFIG_CORS_REJECTED",
+        ])
+        self.assertEqual(public_error.call_count, 5)
+
+    def test_repeated_requests_from_two_sessions_share_limit(self):
+        original = st.get_option
+        st.cache_resource.clear()
+
+        def option(key):
+            return False if key == "server.enableCORS" else original(key)
+
+        with (
+            patch.object(st, "get_option", side_effect=option),
+            self.assertLogs("mindharmony.public_demo", level="WARNING") as records,
+        ):
+            first = AppTest.from_file(str(APP)).run()
+            second = AppTest.from_file(str(APP)).run()
+            first.run()
+        for app in (first, second):
+            self.assertEqual([error.value for error in app.error], [UNAVAILABLE])
+            self.assertNotIn("four_snapshot", app.session_state)
+        self.assertEqual([item.getMessage() for item in records.records], ["DEMO_CONFIG_CORS_REJECTED"])

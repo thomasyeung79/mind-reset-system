@@ -1,5 +1,9 @@
 """Read-only public demo for the anonymous Community Cloud candidate."""
 
+import logging
+from threading import Lock
+from time import monotonic
+
 import streamlit as st
 
 from mind_reset.content.perspectives.base import PerspectiveRequest
@@ -15,6 +19,24 @@ NOTICE = (
     "가상의 체크인을 보여 주는 읽기 전용 교육용 데모입니다. 의료 서비스나 체크인 입력란은 제공하지 않습니다. 호스팅 플랫폼이 방문 및 사용 정보를 기록할 수 있습니다.",
 )
 UNAVAILABLE = "The public demonstration is unavailable."
+DIAGNOSTIC_INTERVAL_SECONDS = 60
+LOGGER = logging.getLogger("mindharmony.public_demo")
+
+
+@st.cache_resource(show_spinner=False)
+def diagnostic_state():
+    # Shared across reruns and sessions. Contains only fixed codes and monotonic times.
+    return Lock(), {}
+
+
+def reject(code):
+    lock, last_emitted = diagnostic_state()
+    with lock:
+        now = monotonic()
+        if now - last_emitted.get(code, float("-inf")) >= DIAGNOSTIC_INTERVAL_SECONDS:
+            last_emitted[code] = now
+            LOGGER.warning(code)
+    st.error(UNAVAILABLE)
 
 
 def demo_topics():
@@ -37,18 +59,25 @@ def result_is_available(adapter, locale, topic):
 
 
 def run():
+    try:
+        st.set_option("client.showErrorDetails", "none")
+        error_mode = st.get_option("client.showErrorDetails")
+    except Exception:
+        reject("DEMO_CONFIG_ERROR_DETAILS_REJECTED")
+        return
+    if error_mode != "none":
+        reject("DEMO_CONFIG_ERROR_DETAILS_REJECTED")
+        return
+
     st.set_page_config(page_title=BRAND_NAME)
-    if (
-        st.get_option("server.enableCORS") is not True
-        or st.get_option("client.showErrorDetails") not in ("none", False)
-    ):
-        st.error(UNAVAILABLE)
+    if st.get_option("server.enableCORS") is not True:
+        reject("DEMO_CONFIG_CORS_REJECTED")
         return
 
     try:
         topics = demo_topics()
     except Exception:
-        st.error(UNAVAILABLE)
+        reject("DEMO_CONTENT_INIT_FAILED")
         return
 
     st.title(BRAND_NAME)
